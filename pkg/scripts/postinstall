@@ -1,0 +1,19 @@
+#!/bin/bash
+# Jeton .pkg dosya adından okunur (Worker koyar); kurulumun kendisi mevcut install-mac.sh, oturum açan kullanıcı olarak.
+API="https://maadenci.com"
+u=$(stat -f%Su /dev/console); uid=$(id -u "$u")
+asuser() { launchctl asuser "$uid" sudo -u "$u" -H "$@"; }
+fail() {
+  echo "MADENCI: $1" >&2
+  # komut satırı kurulumunda (CI) pencere açma
+  [ -n "$COMMAND_LINE_INSTALL" ] || asuser osascript -e 'on run a' -e 'display dialog (item 1 of a) with title "MADENCI" buttons {"OK"} with icon stop' -e 'end run' "$1"
+  exit 1
+}
+[ "$uid" != 0 ] || fail "Oturum açmış kullanıcı bulunamadı. / No logged-in user."
+tok=$(basename "$1" | grep -oE '[0-9]{1,12}\.[0-9a-f]{64}')
+[ -n "$tok" ] || fail "Dosya adı değiştirilmiş. maadenci.com profilinizden yeniden indirin. / The file was renamed. Download it again from your maadenci.com profile."
+sh=$(curl -fsSL --max-time 60 "$API/api/mac-installer?t=$tok") || fail "Siteye bağlanılamadı. / Could not reach the site."
+cd /
+out=$(printf '%s\n' "$sh" | asuser bash 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] || fail "$(printf '%s\n' "$out" | sed -n '/✗/,$p')"
