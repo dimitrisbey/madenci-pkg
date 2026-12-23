@@ -53,3 +53,13 @@ jobs:
           echo "--- elle çalıştırınca"; "$B" --list || true
           "$B" --test && echo TEST_OK || true
           kill $P || true
+
+      - name: MIDI kaynak testi
+        if: always()
+        run: |
+          launchctl bootout "gui/$(id -u)/com.madenci.midiport" || true
+          clang -Wall -o /tmp/mm src/madenci-midi.c
+          /tmp/mm & P=$!; sleep 3
+          /tmp/mm --list || true
+          /tmp/mm --test && echo TEST_OK
+          kill $P
