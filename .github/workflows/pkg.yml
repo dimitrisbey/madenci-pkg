@@ -66,3 +66,16 @@ jobs:
           /tmp/mm --list || true
           /tmp/mm --test && echo TEST_OK
           kill $P
+      - name: CoreMIDI kontrol
+        if: always()
+        run: |
+          cat > /tmp/t.swift <<'EOF'
+          import CoreMIDI
+          var c = MIDIClientRef(), s = MIDIEndpointRef()
+          print("client", MIDIClientCreate("t" as CFString, nil, nil, &c))
+          print("source", MIDISourceCreate(c, "SWIFT" as CFString, &s))
+          var n: Unmanaged<CFString>?
+          let e = MIDIObjectGetStringProperty(s, kMIDIPropertyName, &n)
+          print("name", e, n?.takeRetainedValue() as String? ?? "-")
+          EOF
+          swift /tmp/t.swift
