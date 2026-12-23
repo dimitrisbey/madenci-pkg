@@ -2,7 +2,7 @@ name: mac-pkg
 on: [push, workflow_dispatch]
 jobs:
   pkg:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: İmza sertifikası (secret yoksa imzasız)
