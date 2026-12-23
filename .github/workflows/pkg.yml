@@ -1,0 +1,43 @@
+name: mac-pkg
+on: [push, workflow_dispatch]
+jobs:
+  pkg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: İmza sertifikası (secret yoksa imzasız)
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12 }}
+          PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          [ -n "$P12" ] || exit 0
+          K=$RUNNER_TEMP/k.keychain-db
+          echo "$P12" | base64 -d > $RUNNER_TEMP/c.p12
+          security create-keychain -p x $K && security set-keychain-settings $K && security unlock-keychain -p x $K
+          security import $RUNNER_TEMP/c.p12 -k $K -P "$PASS" -T /usr/bin/productbuild
+          security set-key-partition-list -S apple-tool:,apple: -s -k x $K >/dev/null
+          security list-keychains -d user -s $K login.keychain-db
+          echo "SIGN=$(security find-identity -v $K | sed -n 's/.*"\(Developer ID Installer[^"]*\)".*/\1/p')" >> $GITHUB_ENV
+      - run: bash pkg/build-pkg.sh
+      - name: Notarize
+        if: env.SIGN != ''
+        env:
+          ID: ${{ secrets.APPLE_ID }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          PW: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          xcrun notarytool submit dist/MADENCI.pkg --apple-id "$ID" --team-id "$TEAM" --password "$PW" --wait | tee n.log
+          grep -q "status: Accepted" n.log
+          xcrun stapler staple dist/MADENCI.pkg
+      - uses: actions/upload-artifact@v4
+        with: { name: MADENCI-pkg, path: dist/MADENCI.pkg }
+      - name: Gerçek macOS'ta kurulum testi
+        env:
+          TOK: ${{ secrets.MDNC_TOKEN }}
+        run: |
+          [ -n "$TOK" ] || { echo "::warning::MDNC_TOKEN yok, kurulum test edilmedi"; exit 0; }
+          cp dist/MADENCI.pkg "$RUNNER_TEMP/MADENCI-Setup_$TOK.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/MADENCI-Setup_$TOK.pkg" -target / || { sudo tail -60 /var/log/install.log; exit 1; }
+          test -d "$HOME/Library/Audio/Plug-Ins/VST3/MADENCI.vst3/Contents"
+          "$HOME/Library/Application Support/MADENCI/madenci-midi" --test
+          echo "KURULUM TESTİ TAMAM"
