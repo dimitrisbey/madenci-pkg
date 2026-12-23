@@ -61,11 +61,14 @@ jobs:
         if: always()
         run: |
           launchctl bootout "gui/$(id -u)/com.madenci.midiport" || true
-          clang -Wall -o /tmp/mm src/madenci-midi.c
+          clang -Wall -arch arm64 -arch x86_64 -mmacosx-version-min=10.13 -framework CoreMIDI -framework CoreFoundation -o /tmp/mm src/madenci-midi.c
           /tmp/mm & P=$!; sleep 3
           /tmp/mm --list || true
           /tmp/mm --test && echo TEST_OK
           kill $P
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: madenci-midi, path: /tmp/mm }
       - name: CoreMIDI kontrol
         if: always()
         run: |
