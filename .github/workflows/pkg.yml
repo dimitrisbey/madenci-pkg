@@ -41,3 +41,15 @@ jobs:
           test -d "$HOME/Library/Audio/Plug-Ins/VST3/MADENCI.vst3/Contents"
           "$HOME/Library/Application Support/MADENCI/madenci-midi" --test
           echo "KURULUM TESTİ TAMAM"
+
+      - name: MIDI teşhis
+        if: failure()
+        run: |
+          D="$HOME/Library/Application Support/MADENCI"; B="$D/madenci-midi"
+          echo "--- günlük"; cat "$D/midiport.log" || true
+          echo "--- servis"; launchctl print "gui/$(id -u)/com.madenci.midiport" || true
+          echo "--- önce"; "$B" --list || true
+          "$B" & P=$!; sleep 5
+          echo "--- elle çalıştırınca"; "$B" --list || true
+          "$B" --test && echo TEST_OK || true
+          kill $P || true
