@@ -5,7 +5,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   pkg:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: İmza sertifikası (secret yoksa imzasız)
