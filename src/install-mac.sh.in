@@ -1,0 +1,363 @@
+#!/bin/bash
+# MADENCI macOS kurulumu. Profil sayfasındaki komutla çalışır:  curl -fsSL "https://maadenci.com/api/mac-installer?t=..." | bash
+# Worker, TOK satırındaki yer tutucunun (dosyada yalnız orada geçer; Worker ilk eşleşmeyi değiştirir) yerine kullanıcının jetonunu koyar.
+# Yaptığı iş: VST3'ü siteden indirir (SHA-256 doğrular) > FL Studio varsa script'i yazar > CoreMIDI'de "MADENCI" portunu
+# açan küçük yardımcıyı LaunchAgent olarak kurar > portu uçtan uca sınar. Yönetici (sudo) gerekmez.
+TOK="__MDNC_TOKEN__"
+API="${MADENCI_API:-https://maadenci.com}"
+
+say() { printf '%s\n' "$*"; }
+die() { printf '\n✗ %s\n' "$*" >&2; exit 1; }
+
+emit_arm64() { cat <<'B64'
+@@ARM64@@
+B64
+}
+emit_x86_64() { cat <<'B64'
+@@X86_64@@
+B64
+}
+
+# FL'nin Mac'teki "registry"si. FL kapalıyken çağrılmalı: FL çıkışta dosyayı yeniden yazar.
+# Çıkış: 0 = ayarlandı, 3 = FL henüz MADENCI girişini kaydetmemiş.
+setup_fl() {
+  perl - "$1" <<'PL'
+use strict; use warnings;
+my $f = shift; open my $in, '<:raw', $f or die "$f: $!\n"; my @l = <$in>; close $in;
+my %t = (Type => '-3', ScriptFolder => 'MADENCI', Enabled => '1');
+my (@s, %seen, $out, $found); $out = '';
+for my $line (@l) {
+  my $hit = join('/', @s) =~ m{/Software/Image-Line/FL Studio \d+(\.\d+)*/Devices/MIDI input/MADENCI$};
+  if ($line =~ /<Key Name="([^"]*)"\s*(\/?)>/) { push @s, $1 unless $2; }
+  elsif ($line =~ m{</Key>}) {
+    if ($hit) {
+      my ($pad, $nl) = $line =~ /^(\s*).*?(\r?\n)?$/; $nl //= "\n";
+      $out .= qq($pad  <Value Name="$_" Type="2">$t{$_}</Value>$nl) for grep { !$seen{$_} } sort keys %t;
+      $found = 1; %seen = ();
+    }
+    pop @s;
+  }
+  elsif ($hit && $line =~ /^(\s*)<Value Name="(Type|ScriptFolder|Enabled)".*?(\r?\n)?$/) {
+    $seen{$2} = 1; $line = qq($1<Value Name="$2" Type="2">$t{$2}</Value>) . ($3 // '');
+  }
+  $out .= $line;
+}
+exit 3 unless $found;
+exit 0 if $out eq join('', @l);
+if (!-e "$f.madenci-backup") { open my $b, '>:raw', "$f.madenci-backup" or die "yedek: $!\n"; print $b @l; close $b or die "yedek: $!\n"; }
+open my $o, '>:raw', "$f.madenci-new" or die "$!\n"; print $o $out; close $o or die "$!\n";
+chmod((stat $f)[2] & 07777, "$f.madenci-new"); rename "$f.madenci-new", $f or die "$!\n";
+PL
+}
+
+# Studio One ve Fender Studio Pro (aynı format). Port adındaki 4D444E32 = madenci-midi.c'deki ID_SRC. DAW kapalıyken çağrılmalı.
+# Çıkış: 0 = ayarlandı, 3 = beklenen bölümler dosyada yok.
+setup_s1() {
+  perl - "$1" <<'PL'
+use strict; use warnings;
+my $f = shift; open my $in, '<:raw', $f or die "$f: $!\n"; local $/; my $old = <$in>; close $in;
+my $new = $old;
+for (['MidiMachineControlReader', 'receivePort', 'Capture/4D444E32::MADENCI'], ['Transport', 'externalSyncEnabled', '1']) {
+  my ($sec, $name, $val) = @$_;
+  $new =~ s{(<Section path="$sec">\s*<Attributes\b[^>]*?)(\s*/>)}{
+    my ($tag, $end) = ($1, $2);
+    $tag =~ s/(\s$name=")[^"]*"/$1$val"/ or $tag .= qq( $name="$val");
+    $tag . $end }e or exit 3;
+}
+exit 0 if $new eq $old;
+if (!-e "$f.madenci-backup") { open my $b, '>:raw', "$f.madenci-backup" or die "yedek: $!\n"; print $b $old; close $b or die "yedek: $!\n"; }
+open my $o, '>:raw', "$f.madenci-new" or die "$!\n"; print $o $new; close $o or die "$!\n";
+chmod((stat $f)[2] & 07777, "$f.madenci-new"); rename "$f.madenci-new", $f or die "$!\n";
+PL
+}
+
+# Ableton/Cubase/REAPER: Windows'taki dosya biçiminin Mac'te aynı olduğu VARSAYILDI (Mac dosyasıyla denenmedi).
+# Yapı tutmazsa 3 döner ve yazmaz. Perl yalnızca "<dosya>.madenci-new" üretir; apply yedekleyip uygular.
+apply() {
+  [ -f "$1.madenci-new" ] || return 0
+  [ -e "$1.madenci-backup" ] || cp -p "$1" "$1.madenci-backup" || return 1
+  cat "$1.madenci-new" > "$1" && rm -f "$1.madenci-new"
+}
+
+setup_ableton() {
+  rm -f "$1.madenci-new"
+  perl - "$1" <<'PL' && apply "$1"
+use strict; use warnings; use Encode qw(encode decode);
+my $f = shift; open my $in, '<:raw', $f or die; local $/; my $b = <$in>;
+sub P { pack('V', length $_[0]) . encode('UTF-16LE', $_[0]) }
+my $rec = 0;
+for ('MADENCI', 'MADENCI Input (MADENCI)') { my $r = "MidiInDevicePreferences\0\0\0\0" . P($_) . P('MADENCI'); $rec++ while $b =~ /\Q$r\E/g }
+exit 3 unless $rec == 1;
+my $end = length($b) - 4; exit 3 if $end < 256 || substr($b, $end) ne "\0\0\0\0";
+my @hit;
+for my $i (($end > 11012 ? $end - 11000 : 12) .. $end - 1) {
+  next unless substr($b, $i - 12, 12) eq pack('V', 1) . "\0" x 8;
+  my ($j, @a) = ($i);
+  for (1 .. 21) {
+    last if $j + 4 > $end; my $n = unpack('V', substr($b, $j, 4)); $j += 4;
+    last if $n < 1 || $n > 256 || $j + 2 * $n > $end;
+    my $v = decode('UTF-16LE', substr($b, $j, 2 * $n)); last if $v =~ /[\x00-\x1f\x7f]/;
+    push @a, $v; $j += 2 * $n;
+  }
+  push @hit, [$i, @a] if @a == 21 && $j == $end;
+}
+exit 3 unless @hit == 1;
+my ($start, @a) = @{ $hit[0] };
+my @mine  = grep { $a[$_] eq 'MADENCI' } map { $_ * 3 } 0 .. 6;
+my @empty = grep { "@a[$_ .. $_ + 2]" eq 'None None None' } map { $_ * 3 } 0 .. 6;
+exit 3 if @mine > 1;
+my $i;
+if (@mine) {
+  $i = $mine[0];
+  exit 3 if $a[$i+2] ne 'None' || ($a[$i+1] ne 'None' && $a[$i+1] ne 'MADENCI');
+  exit 0 if $a[$i+1] eq 'MADENCI';
+} else { exit 3 unless @empty; $i = $empty[0]; $a[$i] = 'MADENCI' }
+$a[$i+1] = 'MADENCI';
+open my $o, '>:raw', "$f.madenci-new" or die; print $o substr($b, 0, $start), (map { P($_) } @a), "\0\0\0\0"; close $o or die;
+PL
+}
+
+# $1 = Defaults.xml, $2 = Port Setup.xml
+setup_cubase() {
+  rm -f "$1.madenci-new"
+  perl - "$1" "$2" <<'PL' && apply "$1"
+use strict; use warnings;
+my ($f, $pf) = @ARGV; local $/;
+open my $in, '<:raw', $f or die; my $old = <$in>;
+open my $ph, '<:raw', $pf or die; my $ports = <$ph>;
+my %c; $c{"$1\0$2"} = 1 while $ports =~ /<string name="ID" value="I\|([^|"]*)\|([^|"]*MADENCI[^|"]*)"/g;
+exit 3 unless %c;
+my @p = split /(?=<string name="Group" value=")/, $old;
+my @mmc = grep { /^<string name="Group" value="MIDI Machine Control Slave"/ } @p;
+my @tr  = grep { /^<string name="Group" value="Transport"/ } @p;
+exit 3 unless @mmc == 1 && @tr == 1;
+sub put { my ($ref, $re, $v) = @_; my $n = () = $$ref =~ /$re/g; exit 3 unless $n == 1; $$ref =~ s/$re/$1$v"/ }
+sub obj { qr/(<obj\b[^>]*\bname="$_[0]"[^>]*(?<!\/)>(?:(?!<\/obj>).)*?<string name="s" value=")[^"]*"/s }
+for my $s (@p) {
+  if ($s eq $tr[0]) { put(\$s, qr/(<string name="MachineSlave" value=")[^"]*"/, 'MIDI'); }
+  next unless $s =~ /^<string name="Group" value="MIDI Machine Control Slave"/;
+  my ($d) = $s =~ /\bname="InputDevice"(?:(?!<\/obj>).)*?<string name="s" value="([^"]*)"/s;
+  my ($po) = $s =~ /\bname="InputPort"(?:(?!<\/obj>).)*?<string name="s" value="([^"]*)"/s;
+  my $k = ($d // '') . "\0" . ($po // ''); ($k) = sort keys %c unless $c{$k};
+  my ($dev, $port) = split /\0/, $k;
+  put(\$s, qr/(<int name="ActivateMmcSlave" value=")[^"]*"/, 1);
+  put(\$s, obj('InputDevice'), $dev);
+  put(\$s, obj('InputPort'), $port);
+}
+my $new = join '', @p; exit 0 if $new eq $old;
+open my $o, '>:raw', "$f.madenci-new" or die; print $o $new; close $o or die;
+PL
+}
+
+# $1 = REAPER klasörü
+setup_reaper() {
+  local ini="$1/reaper.ini"; [ -f "$ini" ] || ini="$1/REAPER.ini"
+  rm -f "$ini.madenci-new"
+  perl - "$ini" "$1/reaper-midihw.ini" <<'PL' && apply "$ini"
+use strict; use warnings;
+my ($f, $hw) = @ARGV; local $/;
+open my $in, '<:raw', $f or die; my $old = <$in>;
+open my $h, '<:raw', $hw or exit 3; my $m = <$h>;
+my @n = $m =~ /^in(\d+)=MADENCI\r?$/mig; exit 3 unless @n == 1 && $n[0] < 128;
+my $key = (qw(midiins_cs midiins_cs_h midiins_cs_x midiins_cs_x_h))[$n[0] / 32];
+exit 3 unless $old =~ /^\[reaper\]\r?\n[^\[]*(?=^\[|\z)/mi;
+my ($at, $len) = ($-[0], $+[0] - $-[0]); my $body = substr $old, $at, $len;
+exit 3 unless $body =~ /^$key=(-?\d+)\r?$/mi;
+my $v = (($1 & 0xFFFFFFFF) | (1 << ($n[0] % 32))); $v -= 4294967296 if $v > 2147483647;
+$body =~ s/^$key=-?\d+/$key=$v/mi;
+my $nl = $body =~ /\r\n/ ? "\r\n" : "\n";
+$body =~ s/^scrubmode=[^\r\n]*/scrubmode=0/mi or $body =~ s/[\r\n]*\z/${nl}scrubmode=0$nl/;
+my $new = $old; substr($new, $at, $len) = $body; exit 0 if $new eq $old;
+open my $o, '>:raw', "$f.madenci-new" or die; print $o $new; close $o or die;
+PL
+}
+
+main() {
+  exec </dev/null
+  [ "$(uname -s)" = Darwin ] || die "Bu kurulum yalnızca macOS içindir."
+  case $TOK in __MDNC_*|"") die "Bu kurulum komutu geçersiz. maadenci.com profilinizden komutu yeniden kopyalayın." ;; esac
+  [ -n "$HOME" ] || die "HOME tanımsız."
+
+  open=$(ps -axco command | grep -i -E '^(FL Studio|OsxFL|FL64|Ableton Live|Live$|Logic Pro|REAPER|Cubase|Nuendo|Studio One|Studio Pro|Fender Studio|Bitwig|Reason|Pro Tools|GarageBand|Digital Performer|Ardour|Waveform|Mixbus)' | sort -u)
+  [ -z "$open" ] || die "Kurulum için tüm DAW'lar kapalı olmalı. Açık olanlar:
+$open
+Kapatıp komutu tekrar çalıştırın."
+
+  T=$(mktemp -d) || die "Geçici klasör oluşturulamadı."
+  trap 'rm -rf "$T"' EXIT
+
+  say "▸ Son sürüm denetleniyor..."
+  code=$(curl -sS --max-time 30 -o "$T/m.json" -w '%{http_code}' -H "X-Token: $TOK" "$API/api/vst/latest?platform=mac") || die "Siteye bağlanılamadı (internet?)."
+  case $code in
+    200) ;;
+    403) die "Bu komutun erişimi yok. maadenci.com profilinizden komutu yeniden kopyalayın." ;;
+    *)   die "Sürüm bilgisi alınamadı (HTTP $code)." ;;
+  esac
+  field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$T/m.json"; }
+  ver=$(field version); sha=$(field sha256); url=$(field url)
+  [ ${#sha} -eq 64 ] && [ -n "$url" ] || die "Sürüm bilgisi okunamadı."
+
+  say "▸ MADENCI ${ver:-?} indiriliyor..."
+  curl -fSL --max-time 600 -o "$T/vst.zip" "$url" || die "İndirme başarısız."
+  got=$(shasum -a 256 "$T/vst.zip" | cut -d' ' -f1)
+  [ "$got" = "$sha" ] || die "İndirilen dosya doğrulanamadı (SHA-256 uyuşmuyor)."
+  ditto -x -k "$T/vst.zip" "$T/x" && [ -d "$T/x/MADENCI.vst3/Contents" ] || die "Arşiv açılamadı ya da içinde MADENCI.vst3 yok."
+
+  VST="$HOME/Library/Audio/Plug-Ins/VST3"
+  mkdir -p "$VST" && rm -rf "$VST/MADENCI.vst3" && ditto "$T/x/MADENCI.vst3" "$VST/MADENCI.vst3" || die "MADENCI.vst3 yazılamadı: $VST"
+  xattr -dr com.apple.quarantine "$VST/MADENCI.vst3" 2>/dev/null
+  # Geliştirici imzası bozulmadıysa dokunmaz; arm64 imzasız kodu yüklemez, bu yüzden bozuksa ad-hoc imzalar
+  codesign --verify --deep "$VST/MADENCI.vst3" 2>/dev/null || codesign --force --deep -s - "$VST/MADENCI.vst3" 2>/dev/null
+  say "✓ VST3 $ver: $VST/MADENCI.vst3"
+
+  # AU (Logic yalnızca AU yükler). Eski zip'te yoksa atlanır.
+  if [ -d "$T/x/MADENCI.component/Contents" ]; then
+    AU="$HOME/Library/Audio/Plug-Ins/Components"
+    mkdir -p "$AU" && rm -rf "$AU/MADENCI.component" && ditto "$T/x/MADENCI.component" "$AU/MADENCI.component" || die "MADENCI.component yazılamadı: $AU"
+    xattr -dr com.apple.quarantine "$AU/MADENCI.component" 2>/dev/null
+    codesign --verify --deep "$AU/MADENCI.component" 2>/dev/null || codesign --force --deep -s - "$AU/MADENCI.component" 2>/dev/null
+    killall -9 AudioComponentRegistrar 2>/dev/null   # AU önbelleğini yenile
+    say "✓ AU (Logic): $AU/MADENCI.component"
+  fi
+
+  FL="$HOME/Documents/Image-Line/FL Studio"
+  if [ -d "$FL" ] || ls -d /Applications/FL\ Studio* >/dev/null 2>&1; then
+    mkdir -p "$FL/Settings/Hardware/MADENCI" || die "FL Studio klasörü oluşturulamadı."
+    cat > "$FL/Settings/Hardware/MADENCI/device_MADENCI.py" <<'PY'
+@@DEVICE_PY@@
+PY
+    say "✓ FL Studio script'i: $FL/Settings/Hardware/MADENCI/device_MADENCI.py"
+  fi
+
+  if ls -d /Applications/Ableton\ Live* >/dev/null 2>&1; then
+    RS="$HOME/Music/Ableton/User Library/Remote Scripts/MADENCI"
+    mkdir -p "$RS" || die "Ableton klasörü oluşturulamadı."
+    cat > "$RS/__init__.py" <<'PY'
+# name=MADENCI (Ableton Live Remote Script)
+from _Framework.ControlSurface import ControlSurface
+
+
+def create_instance(c_instance):
+    return Madenci(c_instance)
+
+
+class Madenci(ControlSurface):
+    _pick = None  # (plugin'de seçilen beat, o anki başlangıç işareti)
+    _mark = None  # son Play'deki başlangıç işareti
+
+    def handle_sysex(self, midi_bytes):
+        # MMC: F0 7F 7F 06 cmd ... F7
+        d = tuple(midi_bytes)
+        if len(d) < 6 or d[1:4] != (0x7F, 0x7F, 0x06):
+            return
+        cmd = d[4]
+        song = self.song()
+        if cmd == 0x44 and len(d) >= 13 and d[5:7] == (0x06, 0x01):
+            hr, mn, sc, fr, sub = d[7] & 0x1F, d[8], d[9], d[10], d[11]
+            sec = hr * 3600 + mn * 60 + sc + (fr + sub / 100.0) / 30.0
+            beat = sec * song.tempo / 60.0  # Live konumu beat cinsinden
+            song.current_song_time = beat
+            self._pick = None
+            if not song.is_playing:
+                song.start_time = beat
+                self._pick = (beat, song.start_time)
+        elif cmd == 0x02 and not song.is_playing:
+            pick, self._pick = self._pick, None
+            if pick and abs(song.start_time - pick[1]) < 0.01:  # plugin'de yeni konum seçildi
+                song.start_playing()
+                self.schedule_message(1, self._jump, pick[0])  # çalarken atlama her zaman tutuyor
+            elif self._mark is not None and abs(song.start_time - self._mark) < 0.01:
+                song.continue_playing()  # durduğu yerden
+            else:
+                song.start_playing()  # Live'da başka yere tıklandı (ya da ilk Play)
+            self._mark = song.start_time
+            self.show_message("MADENCI v5: Play")
+        elif cmd == 0x01 and song.is_playing:
+            song.stop_playing()
+
+    def _jump(self, beat):
+        song = self.song()
+        if song.is_playing:
+            song.current_song_time = beat
+PY
+    say "✓ Ableton script'i: $RS/__init__.py"
+  fi
+
+  APP="$HOME/Library/Application Support/MADENCI"; BIN="$APP/madenci-midi"
+  PLIST="$HOME/Library/LaunchAgents/com.madenci.midiport.plist"; LBL=com.madenci.midiport; UIDN=$(id -u)
+  mkdir -p "$APP" "$HOME/Library/LaunchAgents" || die "Klasör oluşturulamadı: $APP"
+  launchctl bootout "gui/$UIDN/$LBL" 2>/dev/null   # çalışan eski yardımcıyı durdur, dosya değişebilsin
+  arch=x86_64; [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && arch=arm64
+  "emit_$arch" | openssl base64 -d | gunzip > "$BIN.new" && [ -s "$BIN.new" ] || die "MIDI yardımcısı çıkarılamadı."
+  chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "MIDI yardımcısı yazılamadı."
+  xattr -c "$BIN" 2>/dev/null; codesign --force -s - "$BIN" 2>/dev/null
+
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LBL</string>
+<key>ProgramArguments</key><array><string>$BIN</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>10</integer>
+<key>ProcessType</key><string>Interactive</string>
+<key>StandardErrorPath</key><string>$APP/midiport.log</string>
+</dict></plist>
+EOF
+  launchctl bootstrap "gui/$UIDN" "$PLIST" 2>/dev/null || launchctl load -w "$PLIST" || die "MIDI servisi başlatılamadı (launchctl)."
+
+  say "▸ MADENCI MIDI portu sınanıyor..."
+  n=0
+  until "$BIN" --test 2>"$T/test.err"; do
+    n=$((n+1))
+    [ $n -lt 10 ] || die "VST kuruldu ama MIDI portu doğrulanamadı: $(cat "$T/test.err")
+Mevcut uç noktalar: $("$BIN" --list 2>&1 | tr '\n' ';')
+Günlük: $APP/midiport.log"
+    sleep 1
+  done
+  say "✓ MIDI portu: MADENCI (CoreMIDI, uçtan uca sınandı)"
+  REG="$HOME/Library/Preferences/Image-Line/reg.xml"
+  if [ -f "$REG" ]; then
+    setup_fl "$REG"
+    case $? in
+      0) say "✓ FL Studio MIDI ayarı yapıldı." ;;
+      3) say "! FL Studio MADENCI'yi henüz görmedi: FL'yi bir kez açıp kapatın, bu komutu tekrar çalıştırın." ;;
+      *) say "! FL Studio ayarı yazılamadı; MIDI Settings'ten elle ayarlayın." ;;
+    esac
+  fi
+
+  for d in "$HOME/Library/Application Support/PreSonus/Studio One"*; do
+    [ -d "$d" ] || continue
+    s1=""
+    while IFS= read -r f; do
+      grep -q MidiMachineControlReader "$f" && { [ -z "$s1" ] || [ "$f" -nt "$s1" ]; } && s1=$f
+    done < <(find "$d" -type f -name 'Studio One.settings')
+    [ -n "$s1" ] || continue
+    if setup_s1 "$s1"; then say "✓ ${d##*/} MIDI ayarı yapıldı."
+    else say "! ${d##*/} ayarı yazılamadı; External Devices'tan elle ayarlayın."; fi
+  done
+
+  fs=""
+  while IFS= read -r f; do
+    grep -q MidiMachineControlReader "$f" && { [ -z "$fs" ] || [ "$f" -nt "$fs" ]; } && fs=$f
+  done < <(find "$HOME/Library/Application Support/Fender" -type f -path '*Studio Pro*' -name '*.settings' 2>/dev/null)
+  if [ -n "$fs" ]; then
+    if setup_s1 "$fs"; then say "✓ Fender Studio Pro MIDI ayarı yapıldı."
+    else say "! Fender Studio Pro ayarı yazılamadı; External Devices'tan elle ayarlayın."; fi
+  fi
+
+  report() { if "${@:2}"; then say "✓ $1 MIDI ayarı yapıldı."; else say "! $1 ayarı yapılamadı; elle ayarlayın."; fi; }
+  for f in "$HOME/Library/Preferences/Ableton/Live "*/Preferences.cfg; do
+    [ -f "$f" ] && report Ableton setup_ableton "$f"
+  done
+  for d in "$HOME/Library/Preferences/Cubase"*; do
+    [ -f "$d/Defaults.xml" ] && [ -f "$d/Port Setup.xml" ] && report "${d##*/}" setup_cubase "$d/Defaults.xml" "$d/Port Setup.xml"
+  done
+  R="$HOME/Library/Application Support/REAPER"
+  [ -f "$R/reaper-midihw.ini" ] && report REAPER setup_reaper "$R"
+
+  say ""
+  say "Kurulum tamamlandı. FL Studio'yu (varsa) yeniden başlatın: MIDI girişlerinde MADENCI görünür."
+}
+main "$@"

@@ -1,0 +1,7 @@
+#!/bin/sh
+# bootstrap: plist'teki ikiliyi arka planda başlatır; bootout: işareti siler. FAKE_NO_START=1 -> başlatma
+case "$1" in
+  bootstrap) [ -n "$FAKE_NO_START" ] && exit 0; bin=$(sed -n 's|.*<array><string>\(.*\)</string></array>.*|\1|p' "$3"); ( "$bin" >/dev/null 2>&1 & ) ;;
+  bootout) rm -f "$HOME/.fakeport" ;;
+esac
+exit 0

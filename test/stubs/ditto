@@ -1,0 +1,2 @@
+#!/bin/sh
+if [ "$1" = "-x" ]; then mkdir -p "$4" && unzip -q "$3" -d "$4"; else mkdir -p "$2" && cp -R "$1"/. "$2"/; fi
